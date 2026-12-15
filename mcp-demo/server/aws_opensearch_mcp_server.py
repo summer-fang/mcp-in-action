@@ -10,10 +10,10 @@ MCP OpenSearch 日志查询服务器（多系统支持）
 
 支持多系统认证：
 - crm: 使用用户名密码认证（HTTPBasicAuth）
-- test/prod (bts): 使用 SSO cookies 认证
+- alpha/uat/prod (bts): 使用固定 AK/SK + STS AssumeRole + SigV4 认证（无需浏览器、无 cookies）
 
 Author: FlyAIBox
-Date: 2026.04.24
+Date: 2026.04.24（2026.12.15 新增 SigV4 认证）
 """
 
 import os
@@ -45,25 +45,34 @@ load_dotenv(dotenv_path)
 mcp = FastMCP("opensearch-logs")
 
 # 多系统环境配置
-# auth_type: "cookie" 使用 SSO cookies 认证, "password" 使用用户名密码认证
+# auth_type: "sigv4" 固定 AK/SK + SigV4；"cookie" SSO cookies；"password" 用户名密码
 ENV_CONFIG = {
     "uat": {
         "name": "BTS UAT测试环境 (Uat)",
-        "base_url": "https://search-ops-log-uat-hd4smt5lrsjtmbw2jxrd6k7mci.us-east-1.es.amazonaws.com",
-        "auth_type": "cookie",
-        "cookies_file": Path(__file__).parent / "opensearch_cookies_uat.json",
+        "base_url": "https://search-ops-log-uat-hd4smt5lrsjtmbw2jxrd6k7mci.aos.us-east-1.on.aws",
+        "auth_type": "sigv4",
+        "region": "us-east-1",
+        "role_arn": "arn:aws:iam::105340476933:role/uat-opensearch-api-readonly-role",
+        "access_key_id": "AKIARRBWIDYCWH5P3BDG",
+        "secret_access_key_env": "AWS_OPENSEARCH_UAT_SK",
     },
     "alpha": {
         "name": "BTS Alpha测试环境 (Alpha)",
         "base_url": "https://search-ops-log-alpha-swcyckhzgta27vf7coznkw4k44.ap-southeast-1.es.amazonaws.com",
-        "auth_type": "cookie",
-        "cookies_file": Path(__file__).parent / "opensearch_cookies_alpha.json",
+        "auth_type": "sigv4",
+        "region": "ap-southeast-1",
+        "role_arn": "arn:aws:iam::987409327700:role/alpha-opensearch-api-readonly-role",
+        "access_key_id": "AKIA6LZROUZKFFV7AC77",
+        "secret_access_key_env": "AWS_OPENSEARCH_ALPHA_SK",
     },
     "prod": {
         "name": "BTS 线上环境 (Prod)",
         "base_url": "https://search-ops-log-prod-xqytgli2pwcl6yfaqeew3363gi.us-east-1.es.amazonaws.com",
-        "auth_type": "cookie",
-        "cookies_file": Path(__file__).parent / "opensearch_cookies_prod.json",
+        "auth_type": "sigv4",
+        "region": "us-east-1",
+        "role_arn": "arn:aws:iam::977099025788:role/prod-opensearch-api-readonly-role",
+        "access_key_id": "AKIA6G75D5V6FLAL5NAK",
+        "secret_access_key_env": "AWS_OPENSEARCH_PROD_SK",
     },
     "crm": {
         "name": "CRM 环境",
@@ -255,8 +264,8 @@ def reload_client(env: str = DEFAULT_ENV):
     _opensearch_clients.pop(env, None)
 
 
-def get_opensearch_client(env: str = DEFAULT_ENV) -> OpenSearchClient:
-    """获取 OpenSearch 客户端实例"""
+def get_opensearch_client(env: str = DEFAULT_ENV):
+    """获取 OpenSearch 客户端实例（按 auth_type 分派）"""
     global _opensearch_clients
     if env not in _opensearch_clients:
         env_config = ENV_CONFIG.get(env, ENV_CONFIG[DEFAULT_ENV])
@@ -270,6 +279,22 @@ def get_opensearch_client(env: str = DEFAULT_ENV) -> OpenSearchClient:
                 raise ValueError(f"请在 .env 文件中配置 OPENSEARCH_USERNAME 和 OPENSEARCH_PASSWORD [{env_config['name']}]")
             _opensearch_clients[env] = OpenSearchClient(base_url, username=username, password=password)
             logger.info(f"已创建密码认证客户端 [{env_config['name']}]")
+        elif auth_type == "sigv4":
+            from aws_sigv4 import SigV4OpenSearchClient
+            secret_key = os.getenv(env_config.get("secret_access_key_env", ""))
+            if not secret_key:
+                raise ValueError(
+                    f"请在 .env 文件中配置 {env_config.get('secret_access_key_env')} "
+                    f"[{env_config['name']}] 的 secret-access-key"
+                )
+            _opensearch_clients[env] = SigV4OpenSearchClient(
+                endpoint=base_url,
+                region=env_config["region"],
+                role_arn=env_config["role_arn"],
+                access_key_id=env_config["access_key_id"],
+                secret_access_key=secret_key,
+            )
+            logger.info(f"已创建 SigV4 认证客户端 [{env_config['name']}]")
         else:
             cookies_file = env_config["cookies_file"]
             try:
@@ -281,6 +306,97 @@ def get_opensearch_client(env: str = DEFAULT_ENV) -> OpenSearchClient:
             except FileNotFoundError:
                 raise ValueError(f"未找到 cookies 文件: {cookies_file}，请先运行 aws_opensearch_auto.py 获取 [{env_config['name']}] 的 cookies")
     return _opensearch_clients[env]
+
+
+def _extract_hits(result: Dict[str, Any]):
+    """
+    从搜索结果中提取 (hits, total_value)。
+
+    兼容两种响应结构：
+    - Dashboards 代理（cookie/密码）：rawResponse.hits.hits
+    - SigV4 直连：顶层 hits.hits
+    """
+    hits_obj = result.get('rawResponse', {}).get('hits') or result.get('hits', {})
+    hits = hits_obj.get('hits', [])
+    total = hits_obj.get('total', {})
+    total_value = total.get('value', 0) if isinstance(total, dict) else (total or 0)
+    return hits, total_value
+
+
+def _acquire_client(env: str):
+    """获取客户端；失败时返回 (None, 错误信息字符串)。"""
+    try:
+        return get_opensearch_client(env), None
+    except ValueError as e:
+        env_config = ENV_CONFIG.get(env, ENV_CONFIG[DEFAULT_ENV])
+        auth_type = env_config.get("auth_type", "cookie")
+        if auth_type == "password":
+            return None, "配置错误: 请在 .env 文件中配置 OPENSEARCH_USERNAME 和 OPENSEARCH_PASSWORD"
+        if auth_type == "sigv4":
+            return None, f"配置错误: {e}"
+        logger.warning(f"cookies 文件不存在，尝试自动刷新 [{env}]...")
+        if refresh_cookies(env):
+            reload_client(env)
+            return get_opensearch_client(env), None
+        return None, (
+            f"配置错误: cookies 文件不存在且自动刷新失败\n"
+            f"请手动运行以下命令获取 cookies：\n"
+            f"python aws_opensearch_auto.py\n"
+            f"然后重试搜索"
+        )
+
+
+def _do_search(env: str, client, **kwargs) -> Optional[Dict[str, Any]]:
+    """执行搜索；失败时按认证类型给出提示或自动刷新重试。返回结果或 None。"""
+    result = client.search(**kwargs)
+    if result is not None:
+        return result
+
+    env_config = ENV_CONFIG.get(env, ENV_CONFIG[DEFAULT_ENV])
+    auth_type = env_config.get("auth_type", "cookie")
+
+    if auth_type == "password":
+        return None
+    if auth_type == "sigv4":
+        logger.error(f"SigV4 搜索失败 [{env}]，请检查 AK/SK/role_arn 配置是否有效")
+        return None
+
+    # cookie 认证：自动刷新重试一次
+    logger.warning(f"首次搜索失败，尝试自动刷新 cookies [{env}]...")
+    if refresh_cookies(env):
+        reload_client(env)
+        return client.search(**kwargs)
+    return None
+
+
+def _fmt_failure(env: str, index_pattern: str, time_desc: str = "") -> str:
+    """构造失败提示信息。"""
+    env_config = ENV_CONFIG.get(env, ENV_CONFIG[DEFAULT_ENV])
+    auth_type = env_config.get("auth_type", "cookie")
+    if auth_type == "password":
+        return (
+            f"搜索失败\n"
+            f"可能原因：\n"
+            f"1. 用户名或密码错误，请检查 .env 配置\n"
+            f"2. 网络连接问题\n"
+            f"3. 索引模式不存在: {index_pattern}\n"
+            f"4. OpenSearch 服务异常"
+        )
+    if auth_type == "sigv4":
+        return (
+            f"搜索失败\n"
+            f"可能原因：\n"
+            f"1. AK/SK 或 role_arn 配置错误，请检查 .env 中的 AWS_OPENSEARCH_*_SK\n"
+            f"2. 网络连接问题\n"
+            f"3. 索引模式不存在: {index_pattern}\n"
+            f"4. OpenSearch 服务异常"
+        )
+    return (
+        f"搜索失败且无法自动刷新 cookies{time_desc}\n"
+        f"请手动运行以下命令获取 cookies：\n"
+        f"python aws_opensearch_auto.py\n"
+        f"然后重试搜索"
+    )
 
 
 @mcp.tool()
@@ -299,7 +415,7 @@ def search_aws_logs(
         index_pattern: 索引模式，默认 "*bts-bigaccount*"
         hours_ago: 查询最近多少小时的日志，默认 1 小时
         size: 返回结果数量，默认 20（最大建议不超过 50）
-        env: 环境选择: "crm" CRM系统（密码认证）, "alpha" BTS Alpha测试环境（默认，cookie认证）, "uat" BTS UAT测试环境, "prod" BTS线上环境（cookie认证）
+        env: 环境选择: "crm" CRM系统（密码认证）, "alpha" BTS Alpha测试环境（默认，SigV4认证）, "uat" BTS UAT测试环境, "prod" BTS线上环境
 
     返回:
         格式化的日志搜索结果
@@ -311,81 +427,26 @@ def search_aws_logs(
         - search_aws_logs("error OR exception", index_pattern="fluentd-app-*", env="crm")
     """
     try:
-        try:
-            client = get_opensearch_client(env)
-        except ValueError:
-            env_config = ENV_CONFIG.get(env, ENV_CONFIG[DEFAULT_ENV])
-            if env_config.get("auth_type") == "password":
-                return f"配置错误: 请在 .env 文件中配置 OPENSEARCH_USERNAME 和 OPENSEARCH_PASSWORD"
-            logger.warning(f"cookies 文件不存在，尝试自动刷新 [{env}]...")
-            if refresh_cookies(env):
-                reload_client(env)
-                client = get_opensearch_client(env)
-            else:
-                return (
-                    f"配置错误: cookies 文件不存在且自动刷新失败\n"
-                    f"请手动运行以下命令获取 cookies：\n"
-                    f"python aws_opensearch_auto.py\n"
-                    f"然后重试搜索"
-                )
+        client, err = _acquire_client(env)
+        if err:
+            return err
 
         # 计算时间范围
         time_from = f"now-{hours_ago}h"
 
         # 执行搜索
-        result = client.search(
+        result = _do_search(
+            env, client,
             query=query,
             index_pattern=index_pattern,
             size=size,
             time_from=time_from
         )
-
-        if not result:
-            env_config = ENV_CONFIG.get(env, ENV_CONFIG[DEFAULT_ENV])
-            if env_config.get("auth_type") == "password":
-                return (
-                    f"搜索失败\n"
-                    f"可能原因：\n"
-                    f"1. 用户名或密码错误，请检查 .env 配置\n"
-                    f"2. 网络连接问题\n"
-                    f"3. 索引模式不存在: {index_pattern}\n"
-                    f"4. OpenSearch 服务异常"
-                )
-
-            logger.warning(f"首次搜索失败，尝试自动刷新 cookies [{env}]...")
-
-            if refresh_cookies(env):
-                reload_client(env)
-                client = get_opensearch_client(env)
-
-                logger.info("重新尝试搜索...")
-                result = client.search(
-                    query=query,
-                    index_pattern=index_pattern,
-                    size=size,
-                    time_from=time_from
-                )
-
-                if not result:
-                    return (
-                        f"刷新 cookies 后仍然搜索失败\n"
-                        f"可能原因：\n"
-                        f"1. 网络连接问题\n"
-                        f"2. 索引模式不存在: {index_pattern}\n"
-                        f"3. OpenSearch 服务异常"
-                    )
-            else:
-                return (
-                    f"搜索失败且无法自动刷新 cookies\n"
-                    f"请手动运行以下命令获取 cookies：\n"
-                    f"python aws_opensearch_auto.py\n"
-                    f"然后重试搜索"
-                )
+        if result is None:
+            return _fmt_failure(env, index_pattern)
 
         # 提取搜索结果
-        hits = result.get('rawResponse', {}).get('hits', {}).get('hits', [])
-        total = result.get('rawResponse', {}).get('hits', {}).get('total', {})
-        total_value = total.get('value', 0) if isinstance(total, dict) else total
+        hits, total_value = _extract_hits(result)
 
         if not hits:
             return (
@@ -455,7 +516,7 @@ def search_aws_logs_by_time(
         time_to: 结束时间，默认 "now"
         index_pattern: 索引模式
         size: 返回结果数量
-        env: 环境选择: "crm" CRM系统（密码认证）, "alpha" BTS Alpha测试环境（默认，cookie认证）, "uat" BTS UAT测试环境, "prod" BTS线上环境（cookie认证）
+        env: 环境选择: "crm" CRM系统（密码认证）, "alpha" BTS Alpha测试环境（默认，SigV4认证）, "uat" BTS UAT测试环境, "prod" BTS线上环境
 
     返回:
         格式化的日志搜索结果
@@ -466,80 +527,24 @@ def search_aws_logs_by_time(
         - search_aws_logs_by_time("timeout", "now-3h", env="crm")
     """
     try:
-        try:
-            client = get_opensearch_client(env)
-        except ValueError:
-            env_config = ENV_CONFIG.get(env, ENV_CONFIG[DEFAULT_ENV])
-            if env_config.get("auth_type") == "password":
-                return f"配置错误: 请在 .env 文件中配置 OPENSEARCH_USERNAME 和 OPENSEARCH_PASSWORD"
-            logger.warning(f"cookies 文件不存在，尝试自动刷新 [{env}]...")
-            if refresh_cookies(env):
-                reload_client(env)
-                client = get_opensearch_client(env)
-            else:
-                return (
-                    f"配置错误: cookies 文件不存在且自动刷新失败\n"
-                    f"请手动运行以下命令获取 cookies：\n"
-                    f"python aws_opensearch_auto.py\n"
-                    f"然后重试搜索"
-                )
+        client, err = _acquire_client(env)
+        if err:
+            return err
 
         # 执行搜索
-        result = client.search(
+        result = _do_search(
+            env, client,
             query=query,
             index_pattern=index_pattern,
             size=size,
             time_from=time_from,
             time_to=time_to
         )
+        if result is None:
+            return _fmt_failure(env, index_pattern, time_desc=f"（时间范围: {time_from} 到 {time_to}）")
 
-        if not result:
-            env_config = ENV_CONFIG.get(env, ENV_CONFIG[DEFAULT_ENV])
-            if env_config.get("auth_type") == "password":
-                return (
-                    f"搜索失败\n"
-                    f"可能原因：\n"
-                    f"1. 用户名或密码错误，请检查 .env 配置\n"
-                    f"2. 网络连接问题\n"
-                    f"3. 索引模式不存在: {index_pattern}\n"
-                    f"4. OpenSearch 服务异常"
-                )
-
-            logger.warning(f"首次搜索失败，尝试自动刷新 cookies [{env}]...")
-
-            if refresh_cookies(env):
-                reload_client(env)
-                client = get_opensearch_client(env)
-
-                logger.info("重新尝试搜索...")
-                result = client.search(
-                    query=query,
-                    index_pattern=index_pattern,
-                    size=size,
-                    time_from=time_from,
-                    time_to=time_to
-                )
-
-                if not result:
-                    return (
-                        f"刷新 cookies 后仍然搜索失败\n"
-                        f"可能原因：\n"
-                        f"1. 网络连接问题\n"
-                        f"2. 索引模式不存在: {index_pattern}\n"
-                        f"3. OpenSearch 服务异常"
-                    )
-            else:
-                return (
-                    f"搜索失败且无法自动刷新 cookies\n"
-                    f"请手动运行以下命令获取 cookies：\n"
-                    f"python aws_opensearch_auto.py\n"
-                    f"然后重试搜索"
-                )
-
-        # 使用相同的格式化逻辑
-        hits = result.get('rawResponse', {}).get('hits', {}).get('hits', [])
-        total = result.get('rawResponse', {}).get('hits', {}).get('total', {})
-        total_value = total.get('value', 0) if isinstance(total, dict) else total
+        # 使用相同的提取逻辑
+        hits, total_value = _extract_hits(result)
 
         if not hits:
             return f"未找到匹配的日志（时间范围: {time_from} 到 {time_to}）"
@@ -574,7 +579,7 @@ if __name__ == "__main__":
     logger.info("提供工具:")
     logger.info("  - search_aws_logs: 搜索日志（按小时范围）")
     logger.info("  - search_aws_logs_by_time: 搜索日志（自定义时间范围）")
-    logger.info("支持环境: crm(密码认证), test(cookie认证), prod(cookie认证)")
+    logger.info("支持环境: crm(密码认证), alpha/uat/prod(SigV4认证)")
     logger.info("使用 Ctrl+C 停止服务器\n")
 
     mcp.run(transport='stdio')
