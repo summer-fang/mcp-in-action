@@ -178,3 +178,4 @@ mcp-demo/venv_mcp-demo/
 mcp-rag/milvus-mcp-server/volumes/
 mcp-demo/.env
 venv_mcp-demo/*
+mcp-demo/server/db_query_config.json

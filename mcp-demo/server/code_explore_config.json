@@ -1,0 +1,9 @@
+{
+  "repos": [
+    {
+      "name": "rootai",
+      "path": "/Users/bjsttlp314/IdeaProjects/rootai",
+      "description": "面向 QA 和研发的问题分析 Agent（Java 17 / Spring Boot 4.1 / AWS Bedrock Claude）"
+    }
+  ]
+}

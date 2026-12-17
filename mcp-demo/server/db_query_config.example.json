@@ -1,0 +1,35 @@
+{
+  "tool_prefix": "db",
+  "env_label": "业务库",
+  "env_desc": "",
+  "max_rows": 50,
+  "query_timeout_seconds": 10,
+  "max_queries_per_session": 30,
+  "max_cell_chars": 500,
+  "databases": [
+    {
+      "alias": "uc",
+      "description": "用户中心",
+      "host": "127.0.0.1",
+      "port": 3306,
+      "username": "readonly_user",
+      "password": "${DB_PASSWORD}",
+      "schema": "hytech_uc",
+      "tables": [
+        {
+          "name": "t_user",
+          "comment": "用户表",
+          "skip_where_check": false,
+          "columns": [
+            { "name": "id", "type": "bigint", "comment": "用户 ID", "mask": null },
+            { "name": "mobile", "type": "varchar", "comment": "手机号", "mask": "phone" },
+            { "name": "email", "type": "varchar", "comment": "邮箱", "mask": "email" },
+            { "name": "real_name", "type": "varchar", "comment": "姓名", "mask": "name" },
+            { "name": "created_at", "type": "datetime", "comment": "创建时间", "mask": null }
+          ],
+          "indexes": ["PRIMARY (id)", "idx_mobile (mobile)"]
+        }
+      ]
+    }
+  ]
+}
